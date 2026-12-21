@@ -58,20 +58,20 @@ function sendStatus(taskId: string, status: number, extra: Record<string, unknow
     .catch(() => {})
 }
 
-function sendProgress(taskId: string, done: number, total: number, percent?: number): void {
+function sendProgress(taskId: string, done: number, total: number, percent?: number, bytes?: number): void {
   const value = percent ?? (total > 0 ? Math.min(100, Math.round((done / total) * 1000) / 10) : 0)
   chrome.runtime
-    .sendMessage({ target: 'background', type: 'taskProgress', taskId, done, total, percent: value })
+    .sendMessage({ target: 'background', type: 'taskProgress', taskId, done, total, percent: value, bytes })
     .catch(() => {})
 }
 
-function makeProgress(taskId: string, initialDone: number, initialTotal: number): (done: number, total: number) => void {
+function makeProgress(taskId: string): (done: number, total: number, bytes?: number) => void {
   let last = 0
-  return (done, total) => {
+  return (done, total, bytes) => {
     const now = Date.now()
     if (now - last < 300 && (total <= 0 || done < total)) return
     last = now
-    sendProgress(taskId, done, total, total > 0 ? Math.min(100, (done / total) * 100) : 0)
+    sendProgress(taskId, done, total, total > 0 ? Math.min(100, (done / total) * 100) : 0, bytes)
   }
 }
 
@@ -109,7 +109,7 @@ async function downloadMp4(
   else await writable.seek(existing)
 
   let done = existing
-  const progress = makeProgress(task.id, done, total)
+  const progress = makeProgress(task.id)
   try {
     const reader = res.body?.getReader()
     if (!reader) throw new Error('响应没有 body')
@@ -119,14 +119,14 @@ async function downloadMp4(
       if (value) {
         await writable.write(value as unknown as FileSystemWriteChunkType)
         done += value.length
-        progress(done, total)
+        progress(done, total, done)
       }
     }
   } finally {
     await writable.close().catch(() => {})
   }
   if (total <= 0) total = done
-  progress(done, total)
+  progress(done, total, done)
   return { outputName, done, total }
 }
 
@@ -302,8 +302,10 @@ async function downloadM3u8(
   for (const plan of plans) {
     if (await fileExists(taskDir, `${plan.name}.ok`)) done++
   }
-  const progress = makeProgress(task.id, done, total)
-  progress(done, total)
+  const progress = makeProgress(task.id)
+  // shortcut: 重试时失败尝试已读的字节不扣回，速度可能略偏高，需要精确统计时按尝试记账
+  let bytesDone = 0
+  progress(done, total, bytesDone)
 
   await runByDomain(plans, config.maxSegmentWorkers, (p) => p.url, async (plan) => {
     if (signal.aborted) throw new DOMException('Aborted', 'AbortError')
@@ -311,7 +313,10 @@ async function downloadM3u8(
     await retry(
       3,
       async () => {
-        const raw = await fetchBytes(plan.url, headers, signal)
+        const raw = await fetchBytes(plan.url, headers, signal, undefined, (count) => {
+          bytesDone += count
+          progress(done, total, bytesDone)
+        })
         let data = raw
         if (plan.key?.method === 'AES-128') {
           const keyData = keys.get(plan.seg.keyIndex)
@@ -330,7 +335,7 @@ async function downloadM3u8(
       },
     )
     done++
-    progress(done, total)
+    progress(done, total, bytesDone)
   })
 
   if (signal.aborted) throw new DOMException('Aborted', 'AbortError')

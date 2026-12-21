@@ -73,10 +73,30 @@ export async function fetchBytes(
   headers: Record<string, string>,
   signal?: AbortSignal,
   rangeStart?: number,
+  onBytes?: (count: number) => void,
 ): Promise<Uint8Array> {
   const res = await fetchWithHeaders(url, headers, { signal, rangeStart })
   if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`)
-  return new Uint8Array(await res.arrayBuffer())
+  if (!onBytes || !res.body) return new Uint8Array(await res.arrayBuffer())
+  const reader = res.body.getReader()
+  const chunks: Uint8Array[] = []
+  let size = 0
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    if (value) {
+      chunks.push(value)
+      size += value.length
+      onBytes(value.length)
+    }
+  }
+  const out = new Uint8Array(size)
+  let offset = 0
+  for (const chunk of chunks) {
+    out.set(chunk, offset)
+    offset += chunk.length
+  }
+  return out
 }
 
 export async function runLimit<T>(

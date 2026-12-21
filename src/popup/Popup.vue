@@ -15,7 +15,10 @@ const adding = ref('')
 const addedUrls = ref<string[]>([])
 
 const activeCount = computed(
-  () => tasks.value.filter((t) => t.status === STATUS.Running || t.status === STATUS.Pending).length,
+  () =>
+    tasks.value.filter(
+      (t) => t.status === STATUS.Running || t.status === STATUS.Waiting || t.status === STATUS.Pending,
+    ).length,
 )
 
 function formatSize(size?: number): string {

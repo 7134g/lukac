@@ -6,6 +6,7 @@ export const STATUS = {
   Completed: 2,
   Failed: 3,
   Paused: 4,
+  Waiting: 5,
 } as const
 
 export const STATUS_TEXT: Record<number, string> = {
@@ -14,6 +15,7 @@ export const STATUS_TEXT: Record<number, string> = {
   2: '已完成',
   3: '失败',
   4: '已暂停',
+  5: '等待中',
 }
 
 export const DEFAULT_CONFIG: Config = {

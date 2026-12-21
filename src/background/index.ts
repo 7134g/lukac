@@ -30,6 +30,25 @@ const running = new Set<string>()
 let pumping = false
 let bootPromise: Promise<void> | null = null
 let offscreenPromise: Promise<void> | null = null
+let lastQueuedAt = 0
+
+interface SpeedSample {
+  bytes: number
+  ts: number
+  speed: number
+}
+
+const speedSamples = new Map<string, SpeedSample>()
+
+function nextQueuedAt(): number {
+  lastQueuedAt = Math.max(Date.now(), lastQueuedAt + 1)
+  return lastQueuedAt
+}
+
+function clearSpeed(task: Task): void {
+  speedSamples.delete(task.id)
+  task.speed = undefined
+}
 
 function broadcast(type: string, payload: Record<string, unknown> = {}): void {
   chrome.runtime.sendMessage({ type, ...payload }).catch(() => {})
@@ -82,15 +101,33 @@ async function doBoot(): Promise<void> {
   } catch {
     // ignore
   }
+  const waiting = await getTasksByStatus(STATUS.Waiting)
   const orphans = await getTasksByStatus(STATUS.Running)
-  if (orphans.length) {
-    await logInfo(`恢复 ${orphans.length} 个中断任务`)
-    for (const task of orphans) {
-      task.status = STATUS.Pending
-      task.updatedAt = Date.now()
-      await putTask(task)
-      if (!queue.includes(task.id)) queue.push(task.id)
+  let minQueuedAt = Infinity
+  for (const task of waiting) {
+    if (typeof task.queuedAt === 'number') {
+      minQueuedAt = Math.min(minQueuedAt, task.queuedAt)
+      lastQueuedAt = Math.max(lastQueuedAt, task.queuedAt)
     }
+  }
+  const now = Date.now()
+  if (orphans.length) await logInfo(`恢复 ${orphans.length} 个中断任务`)
+  let orphanQueuedAt = Math.min(minQueuedAt, now) - orphans.length
+  for (const task of orphans) {
+    task.status = STATUS.Waiting
+    task.queuedAt = orphanQueuedAt++
+    clearSpeed(task)
+    task.updatedAt = now
+    await putTask(task)
+    waiting.push(task)
+  }
+  lastQueuedAt = Math.max(lastQueuedAt, orphanQueuedAt - 1)
+  waiting.sort((a, b) => (a.queuedAt ?? 0) - (b.queuedAt ?? 0))
+  for (const task of waiting) {
+    if (!queue.includes(task.id)) queue.push(task.id)
+  }
+  if (waiting.length) {
+    broadcast('tasksChanged')
     void pump()
   }
 }
@@ -105,7 +142,7 @@ async function pump(): Promise<void> {
       const id = queue.shift()!
       if (running.has(id)) continue
       const task = await getTask(id)
-      if (!task || task.status !== STATUS.Pending) continue
+      if (!task || task.status !== STATUS.Waiting) continue
       try {
         await startTask(task, config)
       } catch (e) {
@@ -113,6 +150,7 @@ async function pump(): Promise<void> {
         running.delete(id)
         task.status = STATUS.Failed
         task.error = message
+        clearSpeed(task)
         task.updatedAt = Date.now()
         await putTask(task)
         broadcast('taskUpdated', { task })
@@ -128,6 +166,8 @@ async function startTask(task: Task, config: Config): Promise<void> {
   task.status = STATUS.Running
   task.error = undefined
   task.command = undefined
+  task.queuedAt = undefined
+  clearSpeed(task)
   task.updatedAt = Date.now()
   await putTask(task)
   running.add(task.id)
@@ -155,9 +195,11 @@ async function enqueueIfStartable(id: string): Promise<Task | undefined> {
   const task = await getTask(id)
   if (!task) return undefined
   if (!new Set<number>([STATUS.Pending, STATUS.Paused, STATUS.Failed]).has(task.status)) return task
-  task.status = STATUS.Pending
+  task.status = STATUS.Waiting
   task.error = undefined
   task.command = undefined
+  task.queuedAt = nextQueuedAt()
+  clearSpeed(task)
   task.updatedAt = Date.now()
   await putTask(task)
   broadcast('taskUpdated', { task })
@@ -316,6 +358,7 @@ async function deleteTask(payload: Record<string, unknown>): Promise<void> {
   }
   const index = queue.indexOf(id)
   if (index >= 0) queue.splice(index, 1)
+  speedSamples.delete(id)
   await deleteTaskRecord(id)
   void removeRefererRules(id)
   if (deleteFiles) {
@@ -340,8 +383,11 @@ async function startAll(): Promise<number> {
   let count = 0
   for (const task of tasks) {
     if (task.status === STATUS.Pending || task.status === STATUS.Paused) {
-      task.status = STATUS.Pending
+      task.status = STATUS.Waiting
       task.error = undefined
+      task.command = undefined
+      task.queuedAt = nextQueuedAt()
+      clearSpeed(task)
       task.updatedAt = Date.now()
       await putTask(task)
       enqueue(task.id)
@@ -350,6 +396,29 @@ async function startAll(): Promise<number> {
   }
   broadcast('tasksChanged')
   return count
+}
+
+async function prioritizeTask(payload: Record<string, unknown>): Promise<Task> {
+  const id = String(payload.id || '')
+  const task = await getTask(id)
+  if (!task) throw new Error('任务不存在')
+  if (task.status !== STATUS.Waiting) throw new Error('只有等待中的任务可以优先')
+  const index = queue.indexOf(id)
+  if (index >= 0) queue.splice(index, 1)
+  queue.unshift(id)
+  const waiting = await getTasksByStatus(STATUS.Waiting)
+  let min = Infinity
+  for (const other of waiting) {
+    if (other.id !== id && typeof other.queuedAt === 'number' && other.queuedAt < min) {
+      min = other.queuedAt
+    }
+  }
+  task.queuedAt = Number.isFinite(min) ? Math.floor(min) - 1 : nextQueuedAt()
+  task.updatedAt = Date.now()
+  await putTask(task)
+  broadcast('taskUpdated', { task })
+  void pump()
+  return task
 }
 
 async function pauseTask(payload: Record<string, unknown>): Promise<void> {
@@ -367,6 +436,8 @@ async function pauseTask(payload: Record<string, unknown>): Promise<void> {
     }
   }
   task.status = STATUS.Paused
+  task.queuedAt = undefined
+  clearSpeed(task)
   task.updatedAt = Date.now()
   await putTask(task)
   broadcast('taskUpdated', { task })
@@ -387,12 +458,21 @@ async function pauseAll(): Promise<void> {
     const task = await getTask(id)
     if (task) {
       task.status = STATUS.Paused
+      clearSpeed(task)
       task.updatedAt = Date.now()
       await putTask(task)
       broadcast('taskUpdated', { task })
     }
     void removeRefererRules(id)
   }
+  const waiting = await getTasksByStatus(STATUS.Waiting)
+  for (const task of waiting) {
+    task.status = STATUS.Pending
+    task.queuedAt = undefined
+    task.updatedAt = Date.now()
+    await putTask(task)
+  }
+  if (waiting.length) broadcast('tasksChanged')
 }
 
 async function retryTask(payload: Record<string, unknown>): Promise<Task | undefined> {
@@ -415,6 +495,8 @@ async function redownloadTask(payload: Record<string, unknown>): Promise<Task | 
   task.percent = 0
   task.error = undefined
   task.command = undefined
+  task.queuedAt = undefined
+  clearSpeed(task)
   task.updatedAt = Date.now()
   await putTask(task)
   broadcast('taskUpdated', { task })
@@ -478,8 +560,10 @@ async function resumeAuthPaused(): Promise<number> {
   let count = 0
   for (const task of tasks) {
     if (task.status === STATUS.Paused && (task.error || '').includes('保存目录')) {
-      task.status = STATUS.Pending
+      task.status = STATUS.Waiting
       task.error = undefined
+      task.queuedAt = nextQueuedAt()
+      clearSpeed(task)
       task.updatedAt = Date.now()
       await putTask(task)
       enqueue(task.id)
@@ -524,6 +608,8 @@ async function handleMessage(msg: Envelope): Promise<unknown> {
       return updateTask(msg)
     case 'startTask':
       return enqueueIfStartable(String(msg.id || ''))
+    case 'prioritizeTask':
+      return prioritizeTask(msg)
     case 'startAll':
       return startAll()
     case 'pauseTask':
@@ -575,7 +661,21 @@ async function handleMessage(msg: Envelope): Promise<unknown> {
       task.done = Number(msg.done) || 0
       task.total = Number(msg.total) || 0
       task.percent = Number(msg.percent) || 0
-      task.updatedAt = Date.now()
+      const now = Date.now()
+      if (msg.bytes !== undefined) {
+        const bytes = Math.max(0, Number(msg.bytes) || 0)
+        const prev = speedSamples.get(id)
+        if (prev && now > prev.ts && bytes >= prev.bytes) {
+          const instant = ((bytes - prev.bytes) * 1000) / (now - prev.ts)
+          prev.speed = prev.speed > 0 ? prev.speed * 0.6 + instant * 0.4 : instant
+          prev.bytes = bytes
+          prev.ts = now
+          task.speed = Math.round(prev.speed)
+        } else {
+          speedSamples.set(id, { bytes, ts: now, speed: 0 })
+        }
+      }
+      task.updatedAt = now
       await putTask(task)
       broadcast('taskUpdated', { task })
       return null
@@ -587,6 +687,7 @@ async function handleMessage(msg: Envelope): Promise<unknown> {
       const status = Number(msg.status) as TaskStatus
       task.status = status
       task.updatedAt = Date.now()
+      if (status !== STATUS.Running) clearSpeed(task)
       if (msg.error !== undefined) task.error = String(msg.error)
       if (msg.command !== undefined) task.command = String(msg.command)
       if (msg.taskDir !== undefined) task.taskDir = String(msg.taskDir)

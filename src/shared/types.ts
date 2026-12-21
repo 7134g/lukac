@@ -1,6 +1,6 @@
 export type TaskType = 'm3u8' | 'mp4'
 
-export type TaskStatus = 0 | 1 | 2 | 3 | 4
+export type TaskStatus = 0 | 1 | 2 | 3 | 4 | 5
 
 export interface Task {
   id: string
@@ -16,6 +16,8 @@ export interface Task {
   done: number
   total: number
   percent: number
+  speed?: number
+  queuedAt?: number
   error?: string
   command?: string
   taskDir?: string

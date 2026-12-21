@@ -54,12 +54,26 @@ const activeCount = computed(
   () => tasks.value.filter((t) => t.status === STATUS.Running).length,
 )
 
+const waitingOrder = computed<Record<string, number>>(() => {
+  const waiting = tasks.value
+    .filter((t) => t.status === STATUS.Waiting)
+    .sort((a, b) => (a.queuedAt ?? 0) - (b.queuedAt ?? 0))
+  return Object.fromEntries(waiting.map((t, index) => [t.id, index + 1]))
+})
+
 function statusType(status: TaskStatus): 'success' | 'info' | 'warning' | 'danger' | 'primary' {
   if (status === STATUS.Completed) return 'success'
   if (status === STATUS.Failed) return 'danger'
   if (status === STATUS.Paused) return 'warning'
   if (status === STATUS.Running) return 'primary'
+  if (status === STATUS.Waiting) return 'primary'
   return 'info'
+}
+
+function formatSpeed(speed?: number): string {
+  if (!speed || speed <= 0) return '-'
+  if (speed < 1024 * 1024) return `${(speed / 1024).toFixed(1)} KB/s`
+  return `${(speed / 1024 / 1024).toFixed(2)} MB/s`
 }
 
 function openOptions(): void {
@@ -156,6 +170,15 @@ async function startTask(task: Task): Promise<void> {
 async function pauseTask(task: Task): Promise<void> {
   try {
     await request('pauseTask', { id: task.id })
+    await refresh()
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : String(e))
+  }
+}
+
+async function prioritizeTask(task: Task): Promise<void> {
+  try {
+    await request('prioritizeTask', { id: task.id })
     await refresh()
   } catch (e) {
     ElMessage.error(e instanceof Error ? e.message : String(e))
@@ -434,7 +457,19 @@ onBeforeUnmount(() => {
           </el-table-column>
           <el-table-column label="状态" width="100">
             <template #default="{ row }">
-              <el-tag size="small" :type="statusType(row.status)">{{ STATUS_TEXT[row.status] }}</el-tag>
+              <el-tag
+                size="small"
+                :type="statusType(row.status)"
+                :effect="row.status === STATUS.Waiting ? 'plain' : 'light'"
+              >
+                {{ STATUS_TEXT[row.status] }}
+              </el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="顺序" width="70" align="center">
+            <template #default="{ row }">
+              <span v-if="row.status === STATUS.Waiting">#{{ waitingOrder[row.id] }}</span>
+              <span v-else class="muted">-</span>
             </template>
           </el-table-column>
           <el-table-column label="进度" width="180">
@@ -449,6 +484,12 @@ onBeforeUnmount(() => {
               <span v-else class="muted">-</span>
             </template>
           </el-table-column>
+          <el-table-column label="速度" width="100">
+            <template #default="{ row }">
+              <span v-if="row.status === STATUS.Running">{{ formatSpeed(row.speed) }}</span>
+              <span v-else class="muted">-</span>
+            </template>
+          </el-table-column>
           <el-table-column label="操作" min-width="240">
             <template #default="{ row }">
               <div class="actions">
@@ -460,7 +501,20 @@ onBeforeUnmount(() => {
                 >
                   {{ row.status === STATUS.Paused ? '继续' : '开始' }}
                 </el-button>
-                <el-button v-if="row.status === STATUS.Running" size="small" @click="pauseTask(row)">
+                <el-button
+                  v-if="row.status === STATUS.Waiting"
+                  size="small"
+                  type="success"
+                  plain
+                  @click="prioritizeTask(row)"
+                >
+                  优先
+                </el-button>
+                <el-button
+                  v-if="row.status === STATUS.Running || row.status === STATUS.Waiting"
+                  size="small"
+                  @click="pauseTask(row)"
+                >
                   暂停
                 </el-button>
                 <el-button v-if="row.status === STATUS.Failed" size="small" type="primary" @click="retryTask(row)">

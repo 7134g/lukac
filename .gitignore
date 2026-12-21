@@ -4,3 +4,4 @@ dist
 dist.crx
 dist.pem
 *.local
+*.zip
