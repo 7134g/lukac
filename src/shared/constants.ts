@@ -23,6 +23,8 @@ export const DEFAULT_CONFIG: Config = {
   maxSegmentWorkers: 5,
   defaultHeaders: {},
   captureEnabled: true,
+  proxyEnabled: false,
+  proxyUrl: '',
   saveDirName: '',
 }
 

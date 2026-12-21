@@ -9,7 +9,8 @@
     "tabs",
     "storage",
     "offscreen",
-    "declarativeNetRequest"
+    "declarativeNetRequest",
+    "proxy"
   ],
   "host_permissions": ["<all_urls>"],
   "background": {

@@ -28,7 +28,7 @@ npm run build
 ## 当前 PoC 能力
 
 - `chrome.webRequest` 捕获 m3u8/mp4 候选，popup 里手动添加，popup 顶部可快速开关捕获。
-- 任务页：筛选、开始/暂停/重试/删除/清空、编辑、更新标题、重新下载、导入 task.txt；「设置」里可改保存目录、默认 Headers、并发和捕获开关。
+- 任务页：筛选、开始/暂停/重试/删除/清空、编辑、更新标题、重新下载、导入 task.txt；「设置」里可改保存目录、默认 Headers、HTTP/SOCKS5 代理、并发和捕获开关。
 - 任务页：「日志」分栏可按日期、级别、任务筛选日志。
 - HLS：主/媒体播放列表解析，最高码率，AES-128-CBC（WebCrypto），分片并发下载，mux.js → fMP4，写入 FSA 目录。
 - MP4：fetch + Range 续传，流式写 FSA 目录。
@@ -42,6 +42,7 @@ npm run build
 - 不支持 DRM（Widevine/SAMPLE-AES/skd）、直播录制、分离音轨的 HLS（`EXT-X-MEDIA`）可能没有声音。
 - 不支持 HEVC-in-TS、AC-3/E-AC-3 的自动重封装；会走“失败 + 分片 + ffmpeg 命令”。
 - FSA 只暴露文件夹名，不暴露绝对路径；Chrome 重启后可能需要重新授权。
+- 设置页的代理开关默认关闭，开启后整个 Chrome 的流量都会走填写的 HTTP/SOCKS5 代理（不只是扩展下载），关闭后恢复系统代理设置；不支持代理用户名密码认证。
 - 没有从旧 Go 项目迁移任务和配置。
 
 ## 测试

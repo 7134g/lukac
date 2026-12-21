@@ -123,7 +123,7 @@ onBeforeUnmount(() => {
     <div class="page-header">
       <div>
         <div class="page-title">Luka 设置</div>
-        <div class="muted">下载目录、默认请求头、并发和捕获</div>
+        <div class="muted">下载目录、默认请求头、网络代理、并发和捕获</div>
       </div>
       <el-button @click="save" type="primary" :loading="saving">保存设置</el-button>
     </div>
@@ -183,7 +183,33 @@ onBeforeUnmount(() => {
     </el-card>
 
     <el-card class="options-card" shadow="never">
-      <template #header>并发与捕获</template>
+      <template #header>网络代理</template>
+      <div class="form-row">
+        <div class="form-label">开启代理</div>
+        <div class="form-content">
+          <el-switch v-model="config.proxyEnabled" />
+        </div>
+      </div>
+      <div class="form-row" style="margin-bottom: 0">
+        <div class="form-label">代理地址</div>
+        <div class="form-content">
+          <el-input
+            v-model="config.proxyUrl"
+            placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080"
+            clearable
+          />
+          <div class="dialog-tip">
+            支持 HTTP 和 SOCKS5，不带协议时按 HTTP 处理；不支持用户名密码认证。开启后整个 Chrome
+            的流量都会走该代理，关闭后恢复系统代理设置。
+          </div>
+        </div>
+      </div>
+    </el-card>
+
+    <el-card class="options-card" shadow="never">
+      <template #header>
+        并发与捕获
+      </template>
       <div class="form-row">
         <div class="form-label">最大并行任务数</div>
         <div class="form-content">
@@ -191,7 +217,9 @@ onBeforeUnmount(() => {
         </div>
       </div>
       <div class="form-row">
-        <div class="form-label">每域名分片并发</div>
+        <div class="form-label">每域名分片并发
+        <i style="color: #C1CFDB">(控制下载速度)</i>
+        </div>
         <div class="form-content">
           <el-input-number v-model="config.maxSegmentWorkers" :min="1" :max="20" />
         </div>

@@ -29,6 +29,8 @@ export interface Config {
   maxSegmentWorkers: number
   defaultHeaders: Record<string, string>
   captureEnabled: boolean
+  proxyEnabled: boolean
+  proxyUrl: string
   saveDirName: string
 }
 

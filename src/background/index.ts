@@ -23,6 +23,7 @@ import { sanitizeHeaders } from '../shared/headers'
 import { logError, logInfo, logWarn, pruneLogs } from '../shared/logger'
 import type { Candidate, Config, ImportItem, Task, TaskStatus, TaskType } from '../shared/types'
 import { installCapture } from './capture'
+import { applyProxy } from './proxy'
 import { applyRefererRules, clearAllRefererRules, removeRefererRules } from './referer'
 
 const queue: string[] = []
@@ -96,6 +97,12 @@ async function ensureBoot(): Promise<void> {
 
 async function doBoot(): Promise<void> {
   installCapture()
+  try {
+    const config = await getConfig()
+    await applyProxy(config.proxyEnabled, config.proxyUrl)
+  } catch (e) {
+    await logWarn(`应用代理设置失败：${e instanceof Error ? e.message : String(e)}`)
+  }
   try {
     await pruneLogs()
   } catch {
@@ -548,6 +555,10 @@ async function updateSetConfig(payload: Record<string, unknown>): Promise<Config
     const n = Number(patch.maxSegmentWorkers)
     if (!Number.isFinite(n) || n < 1) throw new Error('每域名分片并发必须大于 0')
     patch.maxSegmentWorkers = Math.floor(n)
+  }
+  if (patch.proxyEnabled !== undefined || patch.proxyUrl !== undefined) {
+    const current = await getConfig()
+    await applyProxy(Boolean(patch.proxyEnabled ?? current.proxyEnabled), String(patch.proxyUrl ?? current.proxyUrl ?? ''))
   }
   const config = await saveConfig(patch)
   broadcast('configChanged', { config })
