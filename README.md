@@ -4,6 +4,11 @@
 HLS 用 mux.js 重封装成 fMP4，不依赖本地 ffmpeg；不支持的编码会保留分片并给出可复制的 ffmpeg 命令。
 
 
+## 从release下载的压缩包
+解压 lukac-v*.zip
+
+打开 `chrome://extensions`，开启开发者模式，选择“加载已解压的扩展程序”，指向解压好的 `lukac` 目录。
+
 ## 构建
 
 ```bash
@@ -11,7 +16,7 @@ npm install
 npm run build
 ```
 
-然后打开 `chrome://extensions`，开启开发者模式，选择“加载已解压的扩展程序”，指向 `extension/dist`。
+然后打开 `chrome://extensions`，开启开发者模式，选择“加载已解压的扩展程序”，指向 `dist`。
 
 ## 第一次使用
 
