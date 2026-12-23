@@ -2,6 +2,7 @@ import { STATUS, LOG_RETENTION_DAYS } from '../shared/constants'
 import { getUnsyncedLogs, markLogsSynced, todayString } from '../shared/db'
 import { mergeHeaders, sanitizeHeaders } from '../shared/headers'
 import { logError, logInfo, logWarn } from '../shared/logger'
+import { DIRECT_FORMATS } from '../shared/formats'
 import { padIndex, sanitizeName, segmentExtension } from '../shared/naming'
 import type { Config, LogEntry, Task } from '../shared/types'
 import {
@@ -85,7 +86,7 @@ async function downloadMp4(
   headers: Record<string, string>,
   signal: AbortSignal,
 ): Promise<{ outputName: string; done: number; total: number }> {
-  const outputName = outputNameFor(task.name)
+  const outputName = `${sanitizeName(task.name)}.${task.type}`
   const fileHandle = await saveDir.getFileHandle(outputName, { create: true })
   let existing = (await fileHandle.getFile()).size
   const res = await fetchRemote(task.url, headers, { signal, rangeStart: existing })
@@ -446,7 +447,7 @@ export async function runTask(task: Task, config: Config, signal: AbortSignal): 
         task.id,
       )
     }
-    if (task.type === 'mp4') {
+    if (task.type !== 'm3u8') {
       const result = await downloadMp4(task, saveDir, headers, signal)
       sendProgress(task.id, result.done, result.total, 100)
       sendStatus(task.id, STATUS.Completed, { outputName: result.outputName })
@@ -495,7 +496,9 @@ export async function deleteTaskFiles(task: Task): Promise<void> {
     }
   }
   const base = sanitizeName(task.name)
-  await deleteEntry(saveDir, `${base}.mp4`, false)
+  for (const format of DIRECT_FORMATS) {
+    await deleteEntry(saveDir, `${base}.${format.type}`, false)
+  }
   await deleteEntry(saveDir, `${base}.m4a`, false)
   await deleteEntry(saveDir, `${base}.ts`, false)
   await deleteEntry(saveDir, base, true)

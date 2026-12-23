@@ -16,11 +16,12 @@ function findHeader(headers: chrome.webRequest.HttpHeader[] | undefined, name: s
   return found?.value || ''
 }
 
+import { detectDirectTypeByMime, detectDirectTypeByUrl } from '../shared/formats'
+
 function candidateType(url: string, contentType: string): TaskType | null {
   const lower = url.toLowerCase()
   if (/mpegurl/i.test(contentType) || /\.m3u8(?:[?#]|$)/i.test(lower)) return 'm3u8'
-  if (/^video\/mp4/i.test(contentType) || /\.mp4(?:[?#]|$)/i.test(lower)) return 'mp4'
-  return null
+  return detectDirectTypeByUrl(url) ?? detectDirectTypeByMime(contentType)
 }
 
 function toHeaderMap(headers: chrome.webRequest.HttpHeader[] | undefined): Record<string, string> {

@@ -1,4 +1,6 @@
-export type TaskType = 'm3u8' | 'mp4'
+import type { DirectType } from './formats'
+
+export type TaskType = 'm3u8' | DirectType
 
 export type TaskStatus = 0 | 1 | 2 | 3 | 4 | 5
 

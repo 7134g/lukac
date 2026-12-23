@@ -29,6 +29,7 @@ const aesIv = Buffer.alloc(16, 0)
 const aesCipher = createCipheriv('aes-128-cbc', aesKey, aesIv)
 const encryptedSegment = Buffer.concat([aesCipher.update(segment), aesCipher.final()])
 let rangeSeen = ''
+let mkvRangeSeen = ''
 let segmentReferer = ''
 let segmentUA = ''
 const playlist =
@@ -82,12 +83,15 @@ const server = http.createServer((req, res) => {
   } else if (req.url === '/bad-segment.ts') {
     res.writeHead(200, { 'content-type': 'video/mp2t' })
     res.end(badSegment)
-  } else if (req.url === '/video.mp4') {
-    rangeSeen = req.headers.range || ''
-    const start = rangeSeen ? Number(/bytes=(\d+)-/.exec(rangeSeen)?.[1] || 0) : 0
+  } else if (req.url === '/video.mp4' || req.url === '/video.mkv') {
+    const rangeHeader = req.headers.range || ''
+    if (req.url === '/video.mkv') mkvRangeSeen = rangeHeader
+    else rangeSeen = rangeHeader
+    const start = rangeHeader ? Number(/bytes=(\d+)-/.exec(rangeHeader)?.[1] || 0) : 0
+    const contentType = req.url === '/video.mkv' ? 'video/x-matroska' : 'video/mp4'
     if (start > 0) {
       res.writeHead(206, {
-        'content-type': 'video/mp4',
+        'content-type': contentType,
         'content-length': video.length - start,
         'content-range': `bytes ${start}-${video.length - 1}/${video.length}`,
         'accept-ranges': 'bytes',
@@ -95,7 +99,7 @@ const server = http.createServer((req, res) => {
       res.end(video.subarray(start))
     } else {
       res.writeHead(200, {
-        'content-type': 'video/mp4',
+        'content-type': contentType,
         'content-length': video.length,
         'accept-ranges': 'bytes',
       })
@@ -290,6 +294,31 @@ try {
     throw new Error('mp4 output mismatch: ' + JSON.stringify(mp4Output))
   }
   console.log('MP4 Range OK', mp4Output.size, 'bytes')
+
+  await evalOn(
+    tasksTarget.webSocketDebuggerUrl,
+    `(async()=>{const root=await navigator.storage.getDirectory(); const fh=await root.getFileHandle('MKV Test.mkv',{create:true}); const w=await fh.createWritable(); await w.write(Uint8Array.from(atob(${JSON.stringify(partialB64)}),c=>c.charCodeAt(0))); await w.close(); return true})()`,
+  )
+  const mkvCreate = await evalOn(
+    tasksTarget.webSocketDebuggerUrl,
+    `chrome.runtime.sendMessage({target:'background',type:'createTask',payload:{name:'MKV Test',url:'http://127.0.0.1:${webPort}/video.mkv',type:'mkv',header:{}}})`,
+  )
+  const mkvTask = mkvCreate?.data
+  if (!mkvTask?.id) throw new Error('mkv task not created')
+  await evalOn(
+    tasksTarget.webSocketDebuggerUrl,
+    `chrome.runtime.sendMessage({target:'background',type:'startTask',id:${JSON.stringify(mkvTask.id)}})`,
+  )
+  const mkvFinal = await waitForTask(tasksTarget.webSocketDebuggerUrl, tasksTarget, mkvTask.id)
+  if (!mkvFinal || mkvFinal.status !== 2) throw new Error('mkv task not completed: ' + mkvFinal?.error)
+  if (mkvFinal.outputName !== 'MKV Test.mkv') throw new Error('mkv extension wrong: ' + mkvFinal.outputName)
+  if (mkvRangeSeen !== 'bytes=1000-') throw new Error('mkv range not resumed: ' + mkvRangeSeen)
+  const mkvSize = await evalOn(
+    tasksTarget.webSocketDebuggerUrl,
+    `(async()=>{const root=await navigator.storage.getDirectory(); const fh=await root.getFileHandle('MKV Test.mkv'); const f=await fh.getFile(); return f.size})()`,
+  )
+  if (mkvSize !== video.length) throw new Error('mkv output mismatch: ' + mkvSize)
+  console.log('MKV Range OK', mkvSize, 'bytes')
 
   const aesCreate = await evalOn(
     tasksTarget.webSocketDebuggerUrl,

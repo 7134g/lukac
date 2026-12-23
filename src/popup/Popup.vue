@@ -138,7 +138,7 @@ onMounted(() => {
           </el-button>
         </div>
       </template>
-      <el-empty v-else description="当前标签页还没捕获到 m3u8/mp4，播放一会儿再刷新" :image-size="70" />
+      <el-empty v-else description="当前标签页还没捕获到 m3u8 或常见视频，播放一会儿再刷新" :image-size="70" />
     </div>
   </div>
 </template>

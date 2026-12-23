@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { request } from '../shared/messaging'
 import { STATUS, STATUS_TEXT } from '../shared/constants'
+import { DIRECT_FORMATS } from '../shared/formats'
 import type { Task, TaskStatus, TaskType, LogEntry } from '../shared/types'
 import { todayString } from '../shared/db'
 import Options from '../options/Options.vue'
@@ -620,13 +621,13 @@ onBeforeUnmount(() => {
           <el-input v-model="editing.name" placeholder="留空则根据标题自动生成" />
         </el-form-item>
         <el-form-item label="URL" required>
-          <el-input v-model="editing.url" placeholder="m3u8 或 mp4 地址" @blur="detectType" />
+          <el-input v-model="editing.url" placeholder="m3u8 或视频地址" @blur="detectType" />
         </el-form-item>
         <el-form-item label="类型">
-          <el-radio-group v-model="editing.type">
-            <el-radio value="mp4">MP4</el-radio>
-            <el-radio value="m3u8">M3U8</el-radio>
-          </el-radio-group>
+          <el-select v-model="editing.type">
+            <el-option label="M3U8" value="m3u8" />
+            <el-option v-for="format in DIRECT_FORMATS" :key="format.type" :label="format.label" :value="format.type" />
+          </el-select>
         </el-form-item>
         <el-form-item label="请求头">
           <div class="form-content">
