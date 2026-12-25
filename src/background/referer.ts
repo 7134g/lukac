@@ -37,6 +37,7 @@ export function applyRefererRules(
   referer: string | undefined,
   urls: string[],
   userAgent?: string,
+  originUserAgents?: Record<string, string | undefined>,
 ): Promise<void> {
   return withLock(async () => {
     const state = await readState()
@@ -49,7 +50,7 @@ export function applyRefererRules(
       }
       delete state.map[taskId]
     }
-    if ((!referer && !userAgent) || !urls.length) {
+    if ((!referer && !userAgent && !originUserAgents) || !urls.length) {
       await writeState(state)
       return
     }
@@ -68,34 +69,39 @@ export function applyRefererRules(
       await writeState(state)
       return
     }
-    const requestHeaders: chrome.declarativeNetRequest.ModifyHeaderInfo[] = []
-    if (referer) {
-      requestHeaders.push({
-        header: 'Referer',
-        operation: 'set' as unknown as chrome.declarativeNetRequest.HeaderOperation,
-        value: referer,
-      })
-    }
-    if (userAgent) {
-      requestHeaders.push({
-        header: 'User-Agent',
-        operation: 'set' as unknown as chrome.declarativeNetRequest.HeaderOperation,
-        value: userAgent,
-      })
-    }
     let next = state.next
-    const rules: chrome.declarativeNetRequest.Rule[] = [...origins].map((origin) => ({
-      id: next++,
-      priority: 1000,
-      action: {
-        type: 'modifyHeaders' as unknown as chrome.declarativeNetRequest.RuleActionType,
-        requestHeaders,
-      },
-      condition: {
-        urlFilter: '|' + origin,
-        initiatorDomains: [chrome.runtime.id],
-      },
-    }))
+    const rules: chrome.declarativeNetRequest.Rule[] = [...origins].map((origin) => {
+      const requestHeaders: chrome.declarativeNetRequest.ModifyHeaderInfo[] = []
+      if (referer) {
+        requestHeaders.push({
+          header: 'Referer',
+          operation: 'set' as unknown as chrome.declarativeNetRequest.HeaderOperation,
+          value: referer,
+        })
+      }
+      const hasOriginUA =
+        !!originUserAgents && Object.prototype.hasOwnProperty.call(originUserAgents, origin)
+      const agent = hasOriginUA ? originUserAgents![origin] : userAgent
+      if (agent) {
+        requestHeaders.push({
+          header: 'User-Agent',
+          operation: 'set' as unknown as chrome.declarativeNetRequest.HeaderOperation,
+          value: agent,
+        })
+      }
+      return {
+        id: next++,
+        priority: 1000,
+        action: {
+          type: 'modifyHeaders' as unknown as chrome.declarativeNetRequest.RuleActionType,
+          requestHeaders,
+        },
+        condition: {
+          urlFilter: '|' + origin,
+          initiatorDomains: [chrome.runtime.id],
+        },
+      }
+    })
     try {
       await chrome.declarativeNetRequest.updateSessionRules({ addRules: rules })
       state.next = next

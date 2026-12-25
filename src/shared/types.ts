@@ -1,6 +1,62 @@
 import type { DirectType } from './formats'
 
-export type TaskType = 'm3u8' | DirectType
+export type TaskType = 'm3u8' | DirectType | 'youtube'
+
+export type YoutubeMode = 'progressive' | 'merge' | 'audio'
+
+export interface YoutubeContext {
+  apiKey?: string
+  visitorData?: string
+  gl?: string
+  hl?: string
+  clientVersion?: string
+}
+
+export interface YoutubeFormatRef {
+  itag: number
+  mime: string
+  codecs?: string
+  url: string
+  contentLength?: number
+  height?: number
+  width?: number
+  bitrate?: number
+  audioTrackId?: string
+  isAutoDubbed?: boolean
+  client?: string
+  userAgent?: string
+}
+
+export interface YoutubeSource {
+  videoId: string
+  pageUrl: string
+  title: string
+  duration?: number
+  mode: YoutubeMode
+  height?: number
+  video?: YoutubeFormatRef
+  audio?: YoutubeFormatRef
+  resolvedAt: number
+  context?: YoutubeContext
+}
+
+export interface YoutubeChoice {
+  id: string
+  mode: YoutubeMode
+  height?: number
+  label: string
+  estBytes?: number
+  video?: YoutubeFormatRef
+  audio?: YoutubeFormatRef
+}
+
+export interface YoutubeResolveResult {
+  videoId: string
+  title: string
+  duration?: number
+  choices: YoutubeChoice[]
+  context: YoutubeContext
+}
 
 export type TaskStatus = 0 | 1 | 2 | 3 | 4 | 5
 
@@ -24,6 +80,7 @@ export interface Task {
   command?: string
   taskDir?: string
   outputName?: string
+  youtube?: YoutubeSource
 }
 
 export interface Config {

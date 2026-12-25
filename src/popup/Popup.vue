@@ -2,17 +2,26 @@
 import { computed, onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { request } from '../shared/messaging'
-import type { Candidate, Config, Task } from '../shared/types'
+import type { Candidate, Config, Task, YoutubeChoice, YoutubeResolveResult } from '../shared/types'
 import { STATUS } from '../shared/constants'
+import { parseYoutubeVideoId } from '../core/youtube'
 
 const tabId = ref<number | null>(null)
 const tabTitle = ref('')
+const tabUrl = ref('')
 const candidates = ref<Candidate[]>([])
 const tasks = ref<Task[]>([])
 const config = ref<Config | null>(null)
 const loading = ref(false)
 const adding = ref('')
 const addedUrls = ref<string[]>([])
+const youtubeResolved = ref<YoutubeResolveResult | null>(null)
+const youtubeLoading = ref(false)
+const youtubeError = ref('')
+const addingYoutubeChoice = ref('')
+const addedYoutubeChoiceIds = ref<string[]>([])
+
+const isYoutubePage = computed(() => !!parseYoutubeVideoId(tabUrl.value))
 
 const activeCount = computed(
   () =>
@@ -34,7 +43,12 @@ async function load(): Promise<void> {
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true })
     tabTitle.value = tab?.title || ''
+    tabUrl.value = tab?.url || ''
     tabId.value = tab?.id ?? null
+    youtubeResolved.value = null
+    youtubeError.value = ''
+    addedYoutubeChoiceIds.value = []
+    addingYoutubeChoice.value = ''
     config.value = await request<Config>('getConfig')
     tasks.value = await request<Task[]>('getTasks')
     candidates.value = tab?.id != null ? await request<Candidate[]>('getCandidates', { tabId: tab.id }) : []
@@ -42,6 +56,46 @@ async function load(): Promise<void> {
     ElMessage.error(e instanceof Error ? e.message : String(e))
   } finally {
     loading.value = false
+  }
+}
+
+async function resolveYoutube(): Promise<void> {
+  if (tabId.value == null) return
+  youtubeLoading.value = true
+  youtubeError.value = ''
+  try {
+    youtubeResolved.value = await request<YoutubeResolveResult>('resolveYoutube', {
+      tabId: tabId.value,
+      pageUrl: tabUrl.value,
+    })
+  } catch (e) {
+    youtubeResolved.value = null
+    youtubeError.value = e instanceof Error ? e.message : String(e)
+  } finally {
+    youtubeLoading.value = false
+  }
+}
+
+async function addYoutubeChoice(choice: YoutubeChoice): Promise<void> {
+  if (tabId.value == null || !youtubeResolved.value) return
+  addingYoutubeChoice.value = choice.id
+  try {
+    await request<Task>('createYoutubeTask', {
+      tabId: tabId.value,
+      pageUrl: tabUrl.value,
+      videoId: youtubeResolved.value.videoId,
+      title: youtubeResolved.value.title,
+      duration: youtubeResolved.value.duration,
+      choice,
+      context: youtubeResolved.value.context,
+    })
+    addedYoutubeChoiceIds.value = [...addedYoutubeChoiceIds.value, choice.id]
+    ElMessage.success('已加入任务列表，去任务页点“开始下载”')
+    tasks.value = await request<Task[]>('getTasks')
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : String(e))
+  } finally {
+    addingYoutubeChoice.value = ''
   }
 }
 
@@ -115,6 +169,59 @@ onMounted(() => {
     />
 
     <div v-loading="loading">
+      <div v-if="isYoutubePage" class="youtube-box">
+        <div class="youtube-head">
+          <div>
+            <div class="youtube-heading">YouTube 视频</div>
+            <div class="muted">先在页面播放几秒，再解析当前视频（最高 720p，不支持直播/DRM/SABR 独占视频）</div>
+          </div>
+          <el-button
+            size="small"
+            type="primary"
+            :loading="youtubeLoading"
+            style="flex: none"
+            @click="resolveYoutube"
+          >
+            解析当前视频
+          </el-button>
+        </div>
+        <el-alert
+          v-if="youtubeError"
+          type="error"
+          :closable="false"
+          show-icon
+          :title="youtubeError"
+          style="margin-top: 8px"
+        />
+        <template v-if="youtubeResolved">
+          <div class="youtube-video-title" :title="youtubeResolved.title">
+            {{ youtubeResolved.title }}
+          </div>
+          <div
+            v-for="choice in youtubeResolved.choices"
+            :key="choice.id"
+            class="candidate youtube-choice"
+          >
+            <div class="candidate-main">
+              <div class="candidate-title">
+                <el-tag size="small" :type="choice.mode === 'audio' ? 'warning' : 'success'">
+                  {{ choice.mode === 'merge' ? '合并' : choice.mode === 'audio' ? '音频' : '单文件' }}
+                </el-tag>
+                <span>{{ choice.label }}</span>
+              </div>
+            </div>
+            <el-button
+              size="small"
+              type="primary"
+              :loading="addingYoutubeChoice === choice.id"
+              :disabled="addedYoutubeChoiceIds.includes(choice.id)"
+              @click="addYoutubeChoice(choice)"
+            >
+              {{ addedYoutubeChoiceIds.includes(choice.id) ? '已添加' : '添加' }}
+            </el-button>
+          </div>
+        </template>
+      </div>
       <template v-if="candidates.length">
         <div v-for="candidate in candidates" :key="candidate.url" class="candidate">
           <div class="candidate-main">
@@ -138,7 +245,11 @@ onMounted(() => {
           </el-button>
         </div>
       </template>
-      <el-empty v-else description="当前标签页还没捕获到 m3u8 或常见视频，播放一会儿再刷新" :image-size="70" />
+      <el-empty
+        v-else-if="!isYoutubePage"
+        description="当前标签页还没捕获到 m3u8 或常见视频，播放一会儿再刷新"
+        :image-size="70"
+      />
     </div>
   </div>
 </template>

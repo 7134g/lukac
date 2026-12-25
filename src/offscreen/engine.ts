@@ -2,6 +2,7 @@ import { STATUS, LOG_RETENTION_DAYS } from '../shared/constants'
 import { getUnsyncedLogs, markLogsSynced, todayString } from '../shared/db'
 import { mergeHeaders, sanitizeHeaders } from '../shared/headers'
 import { logError, logInfo, logWarn } from '../shared/logger'
+import { request } from '../shared/messaging'
 import { DIRECT_FORMATS } from '../shared/formats'
 import { padIndex, sanitizeName, segmentExtension } from '../shared/naming'
 import type { Config, LogEntry, Task } from '../shared/types'
@@ -35,7 +36,21 @@ import {
 } from '../core/m3u8'
 import { probeTs } from '../core/tsProbe'
 import { TsMuxer } from '../core/mux'
-import { buildConcatList, buildFfmpegCommand, buildLocalPlaylist } from '../core/command'
+import { buildConcatList, buildFfmpegCommand, buildLocalPlaylist, buildYoutubeMergeCommand } from '../core/command'
+import { YOUTUBE_REFERER, buildYoutubeOriginUserAgents } from '../core/youtube'
+import { assertYoutubeMuxSize, muxYoutubeTracks } from '../core/youtubeMux'
+import {
+  YoutubeHttpError,
+  downloadYoutubeParts,
+  isYoutubeAuthStatus,
+  isYoutubeFormatExpired,
+  parseContentRange,
+  planChunks,
+  youtubePartName,
+  type ChunkRange,
+  type YoutubePartStore,
+  type YoutubePartTrack,
+} from '../core/youtubeRange'
 import { SaveDirMissingError, SaveDirPermissionError } from '../core/fs'
 import { clearRefererRules, getReferer, getUserAgent, setRefererRules } from '../core/referer'
 
@@ -433,6 +448,273 @@ async function downloadM3u8(
   }
 }
 
+async function refreshYoutubeTrack(task: Task, track: 'video' | 'audio'): Promise<string> {
+  const source = task.youtube
+  const tracks: Array<{ track: string; url: string; userAgent?: string }> = []
+  if (source?.video) {
+    tracks.push({ track: 'video', url: source.video.url, userAgent: source.video.userAgent })
+  }
+  if (source?.audio) {
+    tracks.push({ track: 'audio', url: source.audio.url, userAgent: source.audio.userAgent })
+  }
+  const result = await request<{ url: string; userAgent?: string; fromPage?: boolean }>(
+    'refreshYoutubeMedia',
+    {
+      taskId: task.id,
+      track,
+      tracks,
+    },
+  )
+  if (!result?.url) throw new Error('刷新下载链接失败')
+  const ref = track === 'audio' ? source?.audio : source?.video
+  if (ref) {
+    ref.url = result.url
+    if (result.fromPage) ref.userAgent = undefined
+    else if (result.userAgent) ref.userAgent = result.userAgent
+  }
+  return result.url
+}
+
+async function probeYoutubeRange(
+  url: string,
+  headers: Record<string, string>,
+  signal: AbortSignal,
+): Promise<number> {
+  const res = await fetchRemote(url, headers, { signal, rangeStart: 0, rangeEnd: 1 })
+  if (isYoutubeAuthStatus(res.status)) {
+    await res.body?.cancel().catch(() => {})
+    throw new YoutubeHttpError(res.status)
+  }
+  if (res.status !== 206) {
+    await res.body?.cancel().catch(() => {})
+    throw new Error(`Range 探测失败（HTTP ${res.status}）`)
+  }
+  const range = parseContentRange(res.headers.get('content-range'))
+  await res.body?.cancel().catch(() => {})
+  if (!range || range.start !== 0 || range.end !== 1 || range.total <= 1) {
+    throw new Error('Range 探测响应无效')
+  }
+  return range.total
+}
+
+async function probeYoutubeTrack(
+  task: Task,
+  track: 'video' | 'audio',
+  headers: Record<string, string>,
+  signal: AbortSignal,
+): Promise<number> {
+  const source = task.youtube!
+  const ref = track === 'audio' ? source.audio : source.video
+  if (!ref) throw new Error('YouTube 任务缺少媒体轨道')
+  if (isYoutubeFormatExpired(ref, source.resolvedAt)) {
+    await logInfo(`YouTube ${track} 链接已过期，刷新后继续`, task.id)
+    await refreshYoutubeTrack(task, track)
+  }
+  let refreshes = 0
+  while (true) {
+    if (signal.aborted) throw new DOMException('Aborted', 'AbortError')
+    try {
+      return await probeYoutubeRange(ref.url, headers, signal)
+    } catch (error) {
+      if (
+        error instanceof YoutubeHttpError &&
+        isYoutubeAuthStatus(error.status) &&
+        refreshes < 1
+      ) {
+        refreshes++
+        await logWarn(
+          `YouTube ${track} 探测被拒绝（HTTP ${error.status}），刷新链接后重试`,
+          task.id,
+        )
+        await refreshYoutubeTrack(task, track)
+        continue
+      }
+      throw error
+    }
+  }
+}
+
+async function fetchYoutubeChunk(
+  track: YoutubePartTrack,
+  chunk: ChunkRange,
+  headers: Record<string, string>,
+  signal: AbortSignal,
+): Promise<Uint8Array> {
+  const res = await fetchRemote(track.url, headers, {
+    signal,
+    rangeStart: chunk.start,
+    rangeEnd: chunk.end,
+  })
+  if (isYoutubeAuthStatus(res.status)) {
+    await res.body?.cancel().catch(() => {})
+    throw new YoutubeHttpError(res.status)
+  }
+  if (res.status !== 206) {
+    await res.body?.cancel().catch(() => {})
+    throw new Error(`分片 ${chunk.index + 1} 下载失败（HTTP ${res.status}）`)
+  }
+  const range = parseContentRange(res.headers.get('content-range'))
+  if (!range || range.start !== chunk.start || range.end !== chunk.end) {
+    await res.body?.cancel().catch(() => {})
+    throw new Error(`分片 ${chunk.index + 1} 的 Content-Range 无效`)
+  }
+  if (range.total !== track.total) {
+    await res.body?.cancel().catch(() => {})
+    throw new Error(`媒体长度发生变化（${track.total} → ${range.total}），请重新开始任务`)
+  }
+  const data = new Uint8Array(await res.arrayBuffer())
+  if (data.byteLength !== chunk.size) {
+    throw new Error(`分片 ${chunk.index + 1} 长度不符（期望 ${chunk.size}，实际 ${data.byteLength}）`)
+  }
+  return data
+}
+
+function youtubePartDirName(trackId: string): string {
+  return trackId === 'audio' ? 'a' : 'v'
+}
+
+function createYoutubePartStore(taskDir: FileSystemDirectoryHandle): YoutubePartStore {
+  return {
+    async hasReadyPart(trackId, chunk) {
+      const dir = await getOrCreateDirectory(taskDir, youtubePartDirName(trackId))
+      try {
+        await dir.getFileHandle(youtubePartName(chunk.index, 'ok'))
+        const handle = await dir.getFileHandle(youtubePartName(chunk.index, 'part'))
+        const file = await handle.getFile()
+        return file.size === chunk.size
+      } catch (e) {
+        if ((e as DOMException).name === 'NotFoundError') return false
+        throw e
+      }
+    },
+    async writeReadyPart(trackId, chunk, data) {
+      const dir = await getOrCreateDirectory(taskDir, youtubePartDirName(trackId))
+      await writeFileBytes(dir, youtubePartName(chunk.index, 'part'), data)
+      await writeFileBytes(dir, youtubePartName(chunk.index, 'ok'), new Uint8Array([1]))
+    },
+  }
+}
+
+async function concatYoutubeTrack(
+  taskDir: FileSystemDirectoryHandle,
+  trackId: 'video' | 'audio',
+  targetDir: FileSystemDirectoryHandle,
+  outputName: string,
+  total: number,
+  signal: AbortSignal,
+): Promise<void> {
+  const partDir = await getOrCreateDirectory(taskDir, youtubePartDirName(trackId))
+  const chunks = planChunks(total)
+  const out = await targetDir.getFileHandle(outputName, { create: true })
+  const writable = await out.createWritable()
+  try {
+    for (const chunk of chunks) {
+      if (signal.aborted) throw new DOMException('Aborted', 'AbortError')
+      const data = await readFileBytes(partDir, youtubePartName(chunk.index, 'part'))
+      if (data.byteLength !== chunk.size) {
+        throw new Error(`分片 ${chunk.index + 1} 文件大小不符`)
+      }
+      await writable.write(data as unknown as FileSystemWriteChunkType)
+    }
+  } catch (e) {
+    await writable.close().catch(() => {})
+    await deleteEntry(targetDir, outputName, false)
+    throw e
+  }
+  await writable.close()
+}
+
+async function runYoutubeTask(
+  task: Task,
+  config: Config,
+  headers: Record<string, string>,
+  signal: AbortSignal,
+): Promise<void> {
+  const source = task.youtube
+  if (!source) throw new Error('YouTube 任务缺少解析信息')
+  const saveDir = await ensureSaveDir()
+  const mediaUrls = [source.video?.url, source.audio?.url].filter(
+    (url): url is string => !!url,
+  )
+  if (!mediaUrls.length) throw new Error('YouTube 任务没有可下载的地址')
+  await setRefererRules(
+    task.id,
+    YOUTUBE_REFERER,
+    mediaUrls,
+    undefined,
+    buildYoutubeOriginUserAgents([source.video, source.audio]),
+  )
+
+  const tracks: YoutubePartTrack[] = []
+  if (source.audio) {
+    const total = await probeYoutubeTrack(task, 'audio', headers, signal)
+    tracks.push({ id: 'audio', url: source.audio.url, total })
+  }
+  if (source.video) {
+    const total = await probeYoutubeTrack(task, 'video', headers, signal)
+    tracks.push({ id: 'video', url: source.video.url, total })
+  }
+  if (!tracks.length) throw new Error('YouTube 任务没有可下载的轨道')
+
+  const taskDirName = sanitizeName(task.name)
+  const taskDir = await getOrCreateDirectory(saveDir, taskDirName)
+  const store = createYoutubePartStore(taskDir)
+  const progress = makeProgress(task.id)
+  const workers = Math.max(1, Math.floor(Number(config.maxSegmentWorkers) || 4))
+  await downloadYoutubeParts(tracks, store, {
+    workers,
+    signal,
+    fetchChunk: (track, chunk, sig) => fetchYoutubeChunk(track, chunk, headers, sig),
+    refreshTrack: (trackId) => refreshYoutubeTrack(task, trackId === 'audio' ? 'audio' : 'video'),
+    onProgress: (done, total, bytes) => progress(done, total, bytes),
+    onLog: (message) => {
+      void logWarn(message, task.id)
+    },
+  })
+  if (signal.aborted) throw new DOMException('Aborted', 'AbortError')
+
+  const byId = new Map(tracks.map((track) => [track.id, track]))
+  const totalBytes = tracks.reduce((sum, track) => sum + track.total, 0)
+  const outputName = outputNameFor(task.name, source.mode === 'audio')
+  if (source.mode === 'merge') {
+    const videoTrack = byId.get('video')
+    const audioTrack = byId.get('audio')
+    if (!videoTrack || !audioTrack) throw new Error('YouTube 合并任务缺少视频或音频轨道')
+    await concatYoutubeTrack(taskDir, 'video', taskDir, 'video.mp4', videoTrack.total, signal)
+    await concatYoutubeTrack(taskDir, 'audio', taskDir, 'audio.m4a', audioTrack.total, signal)
+    await deleteEntry(taskDir, 'v').catch(() => {})
+    await deleteEntry(taskDir, 'a').catch(() => {})
+    let merged: Uint8Array
+    try {
+      assertYoutubeMuxSize(videoTrack.total + audioTrack.total)
+      const videoBytes = await readFileBytes(taskDir, 'video.mp4')
+      const audioBytes = await readFileBytes(taskDir, 'audio.m4a')
+      merged = muxYoutubeTracks(videoBytes, audioBytes)
+    } catch (e) {
+      if (e instanceof DOMException && e.name === 'AbortError') throw e
+      const reason = e instanceof Error ? e.message : String(e)
+      const command = buildYoutubeMergeCommand({ taskDir: taskDirName, outputName })
+      throw new MergeError(
+        `${reason}。已保留 video.mp4 和 audio.m4a，可查看 ffmpeg 命令`,
+        command,
+        taskDirName,
+        outputName,
+      )
+    }
+    await writeFileBytes(saveDir, outputName, merged)
+    await deleteEntry(saveDir, taskDirName)
+  } else {
+    const trackId = source.mode === 'audio' ? 'audio' : 'video'
+    const track = byId.get(trackId)
+    if (!track) throw new Error('YouTube 任务缺少媒体轨道')
+    await concatYoutubeTrack(taskDir, trackId, saveDir, outputName, track.total, signal)
+    await deleteEntry(saveDir, taskDirName)
+  }
+  sendProgress(task.id, totalBytes, totalBytes, 100)
+  sendStatus(task.id, STATUS.Completed, { outputName })
+  await logInfo(`YouTube 下载完成：${outputName}`, task.id)
+}
+
 export async function runTask(task: Task, config: Config, signal: AbortSignal): Promise<void> {
   const referer = getReferer(sanitizeHeaders(mergeHeaders(config.defaultHeaders, task.header)))
   try {
@@ -446,6 +728,10 @@ export async function runTask(task: Task, config: Config, signal: AbortSignal): 
         `设置 Referer 规则失败：${e instanceof Error ? e.message : String(e)}`,
         task.id,
       )
+    }
+    if (task.type === 'youtube') {
+      await runYoutubeTask(task, config, headers, signal)
+      return
     }
     if (task.type !== 'm3u8') {
       const result = await downloadMp4(task, saveDir, headers, signal)

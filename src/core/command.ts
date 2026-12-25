@@ -30,3 +30,10 @@ export function buildFfmpegCommand(options: {
   const bsf = options.needAdts ? ' -bsf:a aac_adtstoasc' : ''
   return `ffmpeg -f concat -safe 0 -i segments.txt -c copy${bsf} -y "${output}"`
 }
+
+export function buildYoutubeMergeCommand(options: {
+  taskDir: string
+  outputName: string
+}): string {
+  return `ffmpeg -i video.mp4 -i audio.m4a -map 0:v:0 -map 1:a:0 -c copy -y "..\\${options.outputName}"`
+}

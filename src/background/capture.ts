@@ -24,6 +24,15 @@ function candidateType(url: string, contentType: string): TaskType | null {
   return detectDirectTypeByUrl(url) ?? detectDirectTypeByMime(contentType)
 }
 
+function isGooglevideoUrl(url: string): boolean {
+  try {
+    const host = new URL(url).hostname.toLowerCase()
+    return host === 'googlevideo.com' || host.endsWith('.googlevideo.com')
+  } catch {
+    return false
+  }
+}
+
 function toHeaderMap(headers: chrome.webRequest.HttpHeader[] | undefined): Record<string, string> {
   const map: Record<string, string> = {}
   for (const h of headers || []) {
@@ -41,7 +50,7 @@ export function installCapture(): void {
 
   chrome.webRequest.onBeforeSendHeaders.addListener(
     (details) => {
-      if (details.tabId >= 0) {
+      if (details.tabId >= 0 && !isGooglevideoUrl(details.url)) {
         pending.set(details.requestId, {
           url: details.url,
           tabId: details.tabId,
@@ -56,6 +65,7 @@ export function installCapture(): void {
 
   chrome.webRequest.onHeadersReceived.addListener(
     (details) => {
+      if (isGooglevideoUrl(details.url)) return undefined
       const contentType = findHeader(details.responseHeaders, 'content-type')
       const type = candidateType(details.url, contentType)
       if (type) {

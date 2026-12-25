@@ -62,6 +62,18 @@ const waitingOrder = computed<Record<string, number>>(() => {
   return Object.fromEntries(waiting.map((t, index) => [t.id, index + 1]))
 })
 
+function taskTypeLabel(type: TaskType): string {
+  if (type === 'm3u8') return 'HLS'
+  if (type === 'youtube') return 'YouTube'
+  return 'MP4'
+}
+
+function taskTypeTag(type: TaskType): 'success' | 'primary' | 'danger' {
+  if (type === 'm3u8') return 'success'
+  if (type === 'youtube') return 'danger'
+  return 'primary'
+}
+
 function statusType(status: TaskStatus): 'success' | 'info' | 'warning' | 'danger' | 'primary' {
   if (status === STATUS.Completed) return 'success'
   if (status === STATUS.Failed) return 'danger'
@@ -449,10 +461,10 @@ onBeforeUnmount(() => {
               <div class="task-url" :title="row.url" @dblclick="copyText(row.url)">{{ row.url }}</div>
             </template>
           </el-table-column>
-          <el-table-column label="类型" width="80">
+          <el-table-column label="类型" width="90">
             <template #default="{ row }">
-              <el-tag size="small" :type="row.type === 'm3u8' ? 'success' : 'primary'">
-                {{ row.type === 'm3u8' ? 'HLS' : 'MP4' }}
+              <el-tag size="small" :type="taskTypeTag(row.type)">
+                {{ taskTypeLabel(row.type) }}
               </el-tag>
             </template>
           </el-table-column>
@@ -525,14 +537,14 @@ onBeforeUnmount(() => {
                   重新下载
                 </el-button>
                 <el-button
-                  v-if="row.status !== STATUS.Running"
+                  v-if="row.status !== STATUS.Running && row.type !== 'youtube'"
                   size="small"
                   @click="openEdit(row)"
                 >
                   编辑
                 </el-button>
                 <el-button
-                  v-if="row.status === STATUS.Pending && row.tabId != null"
+                  v-if="row.status === STATUS.Pending && row.tabId != null && row.type !== 'youtube'"
                   size="small"
                   @click="updateTitle(row)"
                 >
@@ -679,7 +691,7 @@ onBeforeUnmount(() => {
         </div>
         <div class="command-box" style="margin-top: 8px">{{ commandTask.command }}</div>
         <div class="dialog-tip">
-          输出文件：{{ commandTask.outputName || commandTask.name + '.mp4' }}；分片和列表已经留在任务文件夹里。
+          输出文件：{{ commandTask.outputName || commandTask.name + '.mp4' }}；源文件/分片已经留在任务文件夹里。
         </div>
       </template>
       <template #footer>

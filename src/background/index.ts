@@ -25,6 +25,7 @@ import type { Candidate, Config, ImportItem, Task, TaskStatus, TaskType } from '
 import { installCapture } from './capture'
 import { applyProxy } from './proxy'
 import { applyRefererRules, clearAllRefererRules, removeRefererRules } from './referer'
+import { createYoutubeTask, refreshYoutubeMedia, resolveYoutube } from './youtube'
 
 const queue: string[] = []
 const running = new Set<string>()
@@ -317,6 +318,7 @@ async function updateTask(payload: Record<string, unknown>): Promise<Task> {
   const task = await getTask(id)
   if (!task) throw new Error('任务不存在')
   if (task.status === STATUS.Running) throw new Error('运行中的任务不能编辑')
+  if (task.type === 'youtube') throw new Error('YouTube 任务不能编辑')
   const name = String(payload.name ?? task.name)
   const url = String(payload.url ?? task.url)
   const type = (payload.taskType as TaskType | undefined) ?? task.type
@@ -607,6 +609,7 @@ async function handleMessage(msg: Envelope): Promise<unknown> {
         pageUrl?: string
       }
       if (!payload.url?.trim()) throw new Error('URL 不能为空')
+      if (payload.type === 'youtube') throw new Error('YouTube 任务请通过解析当前视频添加')
       return createTask({
         name: payload.name,
         url: payload.url.trim(),
@@ -615,6 +618,15 @@ async function handleMessage(msg: Envelope): Promise<unknown> {
         pageUrl: payload.pageUrl,
       })
     }
+    case 'resolveYoutube':
+      return resolveYoutube(
+        Number(msg.tabId),
+        typeof msg.pageUrl === 'string' ? msg.pageUrl : undefined,
+      )
+    case 'createYoutubeTask':
+      return createYoutubeTask(msg)
+    case 'refreshYoutubeMedia':
+      return refreshYoutubeMedia(msg)
     case 'updateTask':
       return updateTask(msg)
     case 'startTask':
@@ -659,6 +671,7 @@ async function handleMessage(msg: Envelope): Promise<unknown> {
         msg.referer as string | undefined,
         (msg.urls as string[]) || [],
         msg.userAgent as string | undefined,
+        msg.originUserAgents as Record<string, string | undefined> | undefined,
       )
     case 'clearRefererRules':
       return removeRefererRules(String(msg.taskId || ''))

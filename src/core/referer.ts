@@ -29,9 +29,10 @@ export async function setRefererRules(
   referer: string | undefined,
   urls: string[],
   userAgent?: string,
+  originUserAgents?: Record<string, string | undefined>,
 ): Promise<void> {
-  if (!referer && !userAgent) return
-  await request('setRefererRules', { taskId, referer, urls, userAgent })
+  if (!referer && !userAgent && !originUserAgents) return
+  await request('setRefererRules', { taskId, referer, urls, userAgent, originUserAgents })
 }
 
 export async function clearRefererRules(taskId: string): Promise<void> {

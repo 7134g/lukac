@@ -5,6 +5,11 @@ declare module 'mux.js' {
   export default muxjs
 }
 
+declare module 'mp4box' {
+  const MP4Box: any
+  export default MP4Box
+}
+
 declare module '*.vue' {
   import type { DefineComponent } from 'vue'
   const component: DefineComponent<Record<string, unknown>, Record<string, unknown>, unknown>

@@ -5,6 +5,7 @@ export function sleep(ms: number): Promise<void> {
 export interface FetchOptions {
   signal?: AbortSignal
   rangeStart?: number
+  rangeEnd?: number
   method?: string
 }
 
@@ -22,8 +23,13 @@ export async function fetchWithHeaders(
       // 浏览器禁止设置的请求头直接跳过
     }
   }
-  if (options.rangeStart !== undefined && options.rangeStart > 0) {
-    requestHeaders.set('Range', `bytes=${options.rangeStart}-`)
+  if (options.rangeStart !== undefined && (options.rangeStart > 0 || options.rangeEnd !== undefined)) {
+    requestHeaders.set(
+      'Range',
+      options.rangeEnd !== undefined
+        ? `bytes=${options.rangeStart}-${options.rangeEnd}`
+        : `bytes=${options.rangeStart}-`,
+    )
   }
   const init: RequestInit = {
     method: options.method || 'GET',

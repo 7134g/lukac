@@ -1,21 +1,25 @@
-﻿// 端到端冒烟：真实 Chrome 加载 dist，捕获并下载一个 HLS，再测 MP4 Range 续传。
+﻿// 端到端冒烟：真实 Chrome 加载 lukac，捕获并下载一个 HLS，再测 MP4 Range 续传。
 // 用 OPFS 当作保存目录，绕过原生目录选择框；不覆盖 FSA 授权流程。
 // 前置：npm run build，且本机装有 Chrome 152+（Extensions.loadUnpacked）。
 import { spawn } from 'node:child_process'
 import { createCipheriv } from 'node:crypto'
 import fs from 'node:fs'
 import http from 'node:http'
+import { createRequire } from 'node:module'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+const require = createRequire(import.meta.url)
+
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const chromePath =
   process.env.CHROME_PATH || 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe'
-const extensionPath = process.env.EXTENSION_PATH || path.join(root, 'dist')
+const extensionPath = process.env.EXTENSION_PATH || path.join(root, 'lukac')
 const userDataDir = path.join(os.tmpdir(), `luka-extension-e2e-${Date.now()}`)
 const debugPort = Number(process.env.E2E_DEBUG_PORT || 9335)
 const webPort = Number(process.env.E2E_WEB_PORT || 8123)
+const secondWebPort = webPort + 1
 
 if (!fs.existsSync(extensionPath)) {
   throw new Error(`扩展目录不存在：${extensionPath}，先跑 npm run build`)
@@ -43,6 +47,74 @@ const masterPlaylist =
 const page = `<!doctype html><html><head><title>Luka Test Page</title></head><body><script>
 fetch('/playlist.m3u8').then(r => r.text()).then(t => { document.body.textContent = t })
 </script></body></html>`
+
+function makeYoutubeFixture() {
+  const muxjs = require('mux.js')
+  const transmuxer = new muxjs.mp4.Transmuxer({ remux: true })
+  const chunks = []
+  transmuxer.on('data', (seg) => {
+    if (seg.initSegment) chunks.push(Buffer.from(seg.initSegment))
+    if (seg.data) chunks.push(Buffer.from(seg.data))
+  })
+  transmuxer.push(new Uint8Array(segment.subarray(0, 16384)))
+  transmuxer.flush()
+  return Buffer.concat(chunks)
+}
+const ytFixture = makeYoutubeFixture()
+const ytLarge = Buffer.alloc(5 * 1024 * 1024 + 123, 0x5a)
+const ytBadAudio = Buffer.alloc(2048, 0x33)
+const ytBuckets = new Map()
+
+function ytBucket(name) {
+  let bucket = ytBuckets.get(name)
+  if (!bucket) {
+    bucket = { ranges: [], referers: new Set(), userAgents: new Set(), secondChunkStarted: false }
+    ytBuckets.set(name, bucket)
+  }
+  return bucket
+}
+
+function serveYtRange(req, res, pathname, data, options = {}) {
+  const bucket = ytBucket(pathname)
+  const rangeHeader = req.headers.range || ''
+  bucket.ranges.push(rangeHeader)
+  bucket.referers.add(req.headers.referer || '')
+  bucket.userAgents.add(req.headers['user-agent'] || '')
+  res.on('error', () => {})
+  const match = /^bytes=(\d+)-(\d*)$/.exec(rangeHeader)
+  if (!match) {
+    res.writeHead(200, {
+      'content-type': options.contentType || 'video/mp4',
+      'content-length': data.length,
+      'accept-ranges': 'bytes',
+    })
+    res.end(data)
+    return
+  }
+  const start = Number(match[1])
+  const requestedEnd = match[2] ? Number(match[2]) : data.length - 1
+  if (start >= data.length || requestedEnd < start) {
+    res.writeHead(416, { 'content-range': `bytes */${data.length}` })
+    res.end()
+    return
+  }
+  const end = Math.min(requestedEnd, data.length - 1)
+  const body = data.subarray(start, end + 1)
+  const delay = options.pauseOnSecond && start >= 2 * 1024 * 1024 ? 1500 : 0
+  if (options.pauseOnSecond && start >= 2 * 1024 * 1024) bucket.secondChunkStarted = true
+  const send = () => {
+    if (res.writableEnded || res.destroyed) return
+    res.writeHead(206, {
+      'content-type': options.contentType || 'video/mp4',
+      'content-length': body.length,
+      'content-range': `bytes ${start}-${end}/${data.length}`,
+      'accept-ranges': 'bytes',
+    })
+    res.end(body)
+  }
+  if (delay) setTimeout(send, delay)
+  else send()
+}
 
 const server = http.createServer((req, res) => {
   if (req.url.startsWith('/playlist.m3u8')) {
@@ -105,12 +177,41 @@ const server = http.createServer((req, res) => {
       })
       res.end(video)
     }
+  } else if (req.url.startsWith('/yt/')) {
+    const pathname = req.url.split('?')[0]
+    if (pathname === '/yt/progressive') {
+      serveYtRange(req, res, pathname, ytLarge)
+    } else if (pathname === '/yt/pause') {
+      serveYtRange(req, res, pathname, ytLarge, { pauseOnSecond: true })
+    } else if (pathname === '/yt/merge-video') {
+      serveYtRange(req, res, pathname, ytFixture)
+    } else if (pathname === '/yt/merge-video-ua') {
+      serveYtRange(req, res, pathname, ytFixture)
+    } else if (pathname === '/yt/merge-audio' || pathname === '/yt/audio-only') {
+      serveYtRange(req, res, pathname, ytFixture, { contentType: 'audio/mp4' })
+    } else if (pathname === '/yt/bad-audio') {
+      serveYtRange(req, res, pathname, ytBadAudio, { contentType: 'audio/mp4' })
+    } else {
+      res.writeHead(404, { 'content-type': 'text/plain' })
+      res.end('not found')
+    }
   } else {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
     res.end(page)
   }
 })
 await new Promise((resolve) => server.listen(webPort, '127.0.0.1', resolve))
+
+const secondServer = http.createServer((req, res) => {
+  const pathname = (req.url || '').split('?')[0]
+  if (pathname === '/yt/merge-audio-ua') {
+    serveYtRange(req, res, pathname, ytFixture, { contentType: 'audio/mp4' })
+  } else {
+    res.writeHead(404, { 'content-type': 'text/plain' })
+    res.end('not found')
+  }
+})
+await new Promise((resolve) => secondServer.listen(secondWebPort, '127.0.0.1', resolve))
 
 const chrome = spawn(
   chromePath,
@@ -386,6 +487,371 @@ try {
   if (!artifacts.text.includes('000000.ts')) throw new Error('window list missing segment')
   console.log('Failure path OK', badFinal.command)
 
+  const opfsFileStat = async (filePath) => {
+    const parts = filePath.split('/')
+    return evalOn(
+      tasksTarget.webSocketDebuggerUrl,
+      `(async()=>{const root=await navigator.storage.getDirectory(); const parts=${JSON.stringify(parts)}; let dir=root; for(let i=0;i<parts.length-1;i++) dir=await dir.getDirectoryHandle(parts[i]); try { const fh=await dir.getFileHandle(parts[parts.length-1]); const f=await fh.getFile(); return {exists:true,size:f.size,head:[...new Uint8Array(await f.slice(0,8).arrayBuffer())]}; } catch(e){ if(e && e.name==='NotFoundError') return {exists:false}; throw e } })()`,
+    )
+  }
+  const opfsDirExists = async (dirPath) => {
+    const parts = dirPath.split('/')
+    return evalOn(
+      tasksTarget.webSocketDebuggerUrl,
+      `(async()=>{const root=await navigator.storage.getDirectory(); const parts=${JSON.stringify(parts)}; let dir=root; try { for(const part of parts) dir=await dir.getDirectoryHandle(part); return true; } catch(e){ if(e && e.name==='NotFoundError') return false; throw e } })()`,
+    )
+  }
+  const readOpfsBase64 = async (filePath) => {
+    const parts = filePath.split('/')
+    return evalOn(
+      tasksTarget.webSocketDebuggerUrl,
+      `(async()=>{const root=await navigator.storage.getDirectory(); const parts=${JSON.stringify(parts)}; let dir=root; for(let i=0;i<parts.length-1;i++) dir=await dir.getDirectoryHandle(parts[i]); const fh=await dir.getFileHandle(parts[parts.length-1]); const f=await fh.getFile(); const buf=new Uint8Array(await f.arrayBuffer()); let s=''; const step=0x8000; for(let i=0;i<buf.length;i+=step) s+=String.fromCharCode(...buf.subarray(i,i+step)); return btoa(s);})()`,
+    )
+  }
+  const seedYoutubeTask = async (task) => {
+    await evalOn(
+      tasksTarget.webSocketDebuggerUrl,
+      `(async()=>{const db=await new Promise((res,rej)=>{const r=indexedDB.open('luka-extension'); r.onsuccess=()=>res(r.result); r.onerror=()=>rej(r.error)}); await new Promise((res,rej)=>{const tx=db.transaction('tasks','readwrite'); tx.objectStore('tasks').put(${JSON.stringify(task)}); tx.oncomplete=()=>res(true); tx.onerror=()=>rej(tx.error)}); return true})()`,
+    )
+  }
+  const startYoutubeTask = async (taskId) => {
+    await evalOn(
+      tasksTarget.webSocketDebuggerUrl,
+      `chrome.runtime.sendMessage({target:'background',type:'startTask',id:${JSON.stringify(taskId)}})`,
+    )
+  }
+  let ytSeq = 0
+  const ytTask = (name, youtube) => {
+    const now = Date.now()
+    ytSeq++
+    return {
+      id: `yt-e2e-${now}-${ytSeq}`,
+      name,
+      url: 'https://www.youtube.com/watch?v=abcDEF12345',
+      type: 'youtube',
+      header: {},
+      status: 0,
+      createdAt: now,
+      updatedAt: now,
+      pageUrl: 'https://www.youtube.com/watch?v=abcDEF12345',
+      done: 0,
+      total: 0,
+      percent: 0,
+      youtube: {
+        videoId: 'abcDEF12345',
+        pageUrl: 'https://www.youtube.com/watch?v=abcDEF12345',
+        title: name,
+        mode: youtube.mode,
+        height: youtube.height,
+        video: youtube.video,
+        audio: youtube.audio,
+        resolvedAt: now,
+        context: {},
+      },
+    }
+  }
+
+  const createYtRes = await evalOn(
+    tasksTarget.webSocketDebuggerUrl,
+    `chrome.runtime.sendMessage({target:'background',type:'createYoutubeTask',tabId:${testTab.id},pageUrl:'https://www.youtube.com/watch?v=abcDEF12345',videoId:'abcDEF12345',title:'YT Created',duration:10,context:{apiKey:'test'},choice:{id:'merge-720',mode:'merge',height:720,label:'720p',video:{itag:136,mime:'video/mp4',codecs:'avc1.4d401f',height:720,url:'https://rr1---sn-test.googlevideo.com/videoplayback?id=media-test&itag=136&mime=video%2Fmp4&expire=2000000000'},audio:{itag:140,mime:'audio/mp4',codecs:'mp4a.40.2',url:'https://rr1---sn-test.googlevideo.com/videoplayback?id=media-test&itag=140&mime=audio%2Fmp4&expire=2000000000'}}})`,
+  )
+  if (!createYtRes?.ok) throw new Error('createYoutubeTask failed: ' + JSON.stringify(createYtRes))
+  const createdYt = createYtRes.data
+  if (
+    createdYt?.type !== 'youtube' ||
+    createdYt.status !== 0 ||
+    !createdYt.name.includes('720p') ||
+    createdYt.youtube?.video?.itag !== 136 ||
+    createdYt.youtube?.audio?.itag !== 140 ||
+    !createdYt.youtube?.video?.url.includes('itag=136')
+  ) {
+    throw new Error('createYoutubeTask result invalid: ' + JSON.stringify(createdYt).slice(0, 500))
+  }
+  const editYt = await evalOn(
+    tasksTarget.webSocketDebuggerUrl,
+    `chrome.runtime.sendMessage({target:'background',type:'updateTask',id:${JSON.stringify(createdYt.id)},name:'changed',url:'https://www.youtube.com/watch?v=abcDEF12345',taskType:'youtube',header:{}})`,
+  )
+  if (editYt?.ok) throw new Error('youtube task should not be editable')
+  const createManualYt = await evalOn(
+    tasksTarget.webSocketDebuggerUrl,
+    `chrome.runtime.sendMessage({target:'background',type:'createTask',payload:{name:'bad',url:'https://www.youtube.com/watch?v=abcDEF12345',type:'youtube',header:{}}})`,
+  )
+  if (createManualYt?.ok) throw new Error('manual youtube task should be rejected')
+  await evalOn(
+    tasksTarget.webSocketDebuggerUrl,
+    `chrome.runtime.sendMessage({target:'background',type:'deleteTask',id:${JSON.stringify(createdYt.id)},deleteFiles:false})`,
+  )
+  console.log('YouTube createTask OK', createdYt.name)
+
+  const progTask = ytTask('YT Progressive', {
+    mode: 'progressive',
+    height: 360,
+    video: {
+      itag: 18,
+      mime: 'video/mp4',
+      codecs: 'avc1.42001E, mp4a.40.2',
+      url: `http://127.0.0.1:${webPort}/yt/progressive`,
+      contentLength: ytLarge.length,
+      height: 360,
+    },
+  })
+  await seedYoutubeTask(progTask)
+  await startYoutubeTask(progTask.id)
+  const progFinal = await waitForTask(tasksTarget.webSocketDebuggerUrl, tasksTarget, progTask.id, 120)
+  if (!progFinal || progFinal.status !== 2) {
+    throw new Error('youtube progressive failed: ' + JSON.stringify(progFinal))
+  }
+  if (progFinal.outputName !== 'YT Progressive.mp4') {
+    throw new Error('youtube progressive output name wrong: ' + progFinal.outputName)
+  }
+  const progStat = await opfsFileStat('YT Progressive.mp4')
+  if (!progStat.exists || progStat.size !== ytLarge.length) {
+    throw new Error('youtube progressive output mismatch: ' + JSON.stringify(progStat))
+  }
+  if (await opfsDirExists('YT Progressive')) throw new Error('youtube progressive temp dir not cleaned')
+  const progBucket = ytBuckets.get('/yt/progressive')
+  for (const expectedRange of [
+    'bytes=0-1',
+    'bytes=0-2097151',
+    'bytes=2097152-4194303',
+    `bytes=4194304-${ytLarge.length - 1}`,
+  ]) {
+    if (!progBucket.ranges.includes(expectedRange)) {
+      throw new Error(`youtube progressive missing range ${expectedRange}: ${progBucket.ranges.join(', ')}`)
+    }
+  }
+  if (!progBucket.referers.has('https://www.youtube.com/')) {
+    throw new Error('youtube referer missing: ' + JSON.stringify([...progBucket.referers]))
+  }
+  console.log('YouTube progressive OK', progStat.size, 'bytes')
+
+  await evalOn(
+    tasksTarget.webSocketDebuggerUrl,
+    `chrome.runtime.sendMessage({target:'background',type:'deleteTask',id:${JSON.stringify(progTask.id)},deleteFiles:true})`,
+  )
+  if ((await opfsFileStat('YT Progressive.mp4')).exists) {
+    throw new Error('youtube delete files failed')
+  }
+  console.log('YouTube delete OK')
+
+  const audioTask = ytTask('YT Audio', {
+    mode: 'audio',
+    audio: {
+      itag: 140,
+      mime: 'audio/mp4',
+      codecs: 'mp4a.40.2',
+      url: `http://127.0.0.1:${webPort}/yt/audio-only`,
+      contentLength: ytFixture.length,
+    },
+  })
+  await seedYoutubeTask(audioTask)
+  await startYoutubeTask(audioTask.id)
+  const audioFinal = await waitForTask(tasksTarget.webSocketDebuggerUrl, tasksTarget, audioTask.id, 120)
+  if (!audioFinal || audioFinal.status !== 2 || audioFinal.outputName !== 'YT Audio.m4a') {
+    throw new Error('youtube audio failed: ' + JSON.stringify(audioFinal))
+  }
+  const audioOut = Buffer.from(await readOpfsBase64('YT Audio.m4a'), 'base64')
+  if (!audioOut.equals(ytFixture)) throw new Error('youtube audio output mismatch')
+  console.log('YouTube audio OK', audioOut.length, 'bytes')
+
+  const mergeTask = ytTask('YT Merge', {
+    mode: 'merge',
+    height: 720,
+    video: {
+      itag: 136,
+      mime: 'video/mp4',
+      codecs: 'avc1.4d401f',
+      url: `http://127.0.0.1:${webPort}/yt/merge-video`,
+      contentLength: ytFixture.length,
+      height: 720,
+    },
+    audio: {
+      itag: 140,
+      mime: 'audio/mp4',
+      codecs: 'mp4a.40.2',
+      url: `http://127.0.0.1:${webPort}/yt/merge-audio`,
+      contentLength: ytFixture.length,
+    },
+  })
+  await seedYoutubeTask(mergeTask)
+  await startYoutubeTask(mergeTask.id)
+  const mergeFinal = await waitForTask(tasksTarget.webSocketDebuggerUrl, tasksTarget, mergeTask.id, 120)
+  if (!mergeFinal || mergeFinal.status !== 2 || mergeFinal.outputName !== 'YT Merge.mp4') {
+    throw new Error('youtube merge failed: ' + JSON.stringify(mergeFinal))
+  }
+  const mergeOut = Buffer.from(await readOpfsBase64('YT Merge.mp4'), 'base64')
+  if (
+    mergeOut.length <= 1024 ||
+    mergeOut.subarray(4, 8).toString() !== 'ftyp' ||
+    !mergeOut.includes(Buffer.from('moov')) ||
+    !mergeOut.includes(Buffer.from('mdat')) ||
+    !mergeOut.includes(Buffer.from('avc1')) ||
+    !mergeOut.includes(Buffer.from('mp4a'))
+  ) {
+    throw new Error('youtube merge output invalid, size ' + mergeOut.length)
+  }
+  if (await opfsDirExists('YT Merge')) throw new Error('youtube merge temp dir not cleaned')
+  console.log('YouTube merge OK', mergeOut.length, 'bytes')
+
+  const uaMergeTask = ytTask('YT UA Merge', {
+    mode: 'merge',
+    height: 720,
+    video: {
+      itag: 136,
+      mime: 'video/mp4',
+      codecs: 'avc1.4d401f',
+      url: `http://127.0.0.1:${webPort}/yt/merge-video-ua`,
+      contentLength: ytFixture.length,
+      height: 720,
+      userAgent: 'Luka-YT-Video-UA',
+    },
+    audio: {
+      itag: 140,
+      mime: 'audio/mp4',
+      codecs: 'mp4a.40.2',
+      url: `http://127.0.0.1:${secondWebPort}/yt/merge-audio-ua`,
+      contentLength: ytFixture.length,
+      userAgent: 'Luka-YT-Audio-UA',
+    },
+  })
+  await seedYoutubeTask(uaMergeTask)
+  await startYoutubeTask(uaMergeTask.id)
+  const uaFinal = await waitForTask(tasksTarget.webSocketDebuggerUrl, tasksTarget, uaMergeTask.id, 120)
+  if (!uaFinal || uaFinal.status !== 2) {
+    throw new Error('youtube per-origin UA merge failed: ' + JSON.stringify(uaFinal))
+  }
+  const videoUaBucket = ytBuckets.get('/yt/merge-video-ua')
+  const audioUaBucket = ytBuckets.get('/yt/merge-audio-ua')
+  if (
+    !videoUaBucket?.userAgents.has('Luka-YT-Video-UA') ||
+    videoUaBucket.userAgents.size !== 1 ||
+    !videoUaBucket.referers.has('https://www.youtube.com/')
+  ) {
+    throw new Error(
+      'youtube video origin UA/referer wrong: ' +
+        JSON.stringify({
+          userAgents: [...(videoUaBucket?.userAgents || [])],
+          referers: [...(videoUaBucket?.referers || [])],
+        }),
+    )
+  }
+  if (
+    !audioUaBucket?.userAgents.has('Luka-YT-Audio-UA') ||
+    audioUaBucket.userAgents.size !== 1 ||
+    !audioUaBucket.referers.has('https://www.youtube.com/')
+  ) {
+    throw new Error(
+      'youtube audio origin UA/referer wrong: ' +
+        JSON.stringify({
+          userAgents: [...(audioUaBucket?.userAgents || [])],
+          referers: [...(audioUaBucket?.referers || [])],
+        }),
+    )
+  }
+  console.log('YouTube per-origin UA OK', uaFinal.name)
+
+  const badMergeTask = ytTask('YT Bad Merge', {
+    mode: 'merge',
+    height: 720,
+    video: {
+      itag: 136,
+      mime: 'video/mp4',
+      codecs: 'avc1.4d401f',
+      url: `http://127.0.0.1:${webPort}/yt/merge-video`,
+      contentLength: ytFixture.length,
+      height: 720,
+    },
+    audio: {
+      itag: 140,
+      mime: 'audio/mp4',
+      codecs: 'mp4a.40.2',
+      url: `http://127.0.0.1:${webPort}/yt/bad-audio`,
+      contentLength: ytBadAudio.length,
+    },
+  })
+  await seedYoutubeTask(badMergeTask)
+  await startYoutubeTask(badMergeTask.id)
+  const badMergeFinal = await waitForTask(tasksTarget.webSocketDebuggerUrl, tasksTarget, badMergeTask.id, 120)
+  if (!badMergeFinal || badMergeFinal.status !== 3) {
+    throw new Error('youtube bad merge should fail: ' + JSON.stringify(badMergeFinal))
+  }
+  if (
+    !String(badMergeFinal.command || '').includes('ffmpeg -i video.mp4 -i audio.m4a') ||
+    badMergeFinal.taskDir !== 'YT Bad Merge' ||
+    badMergeFinal.outputName !== 'YT Bad Merge.mp4'
+  ) {
+    throw new Error('youtube bad merge fallback metadata wrong: ' + JSON.stringify(badMergeFinal))
+  }
+  const badVideoStat = await opfsFileStat('YT Bad Merge/video.mp4')
+  const badAudioStat = await opfsFileStat('YT Bad Merge/audio.m4a')
+  if (!badVideoStat.exists || badVideoStat.size !== ytFixture.length || !badAudioStat.exists || badAudioStat.size !== ytBadAudio.length) {
+    throw new Error('youtube bad merge artifacts missing: ' + JSON.stringify({ badVideoStat, badAudioStat }))
+  }
+  if ((await opfsFileStat('YT Bad Merge.mp4')).exists) {
+    throw new Error('youtube bad merge should not leave final output')
+  }
+  console.log('YouTube merge fallback OK', badMergeFinal.command)
+
+  await evalOn(
+    tasksTarget.webSocketDebuggerUrl,
+    `chrome.runtime.sendMessage({target:'background',type:'setConfig',config:{maxSegmentWorkers:1}})`,
+  )
+  ytBuckets.delete('/yt/pause')
+  const pauseTask = ytTask('YT Pause', {
+    mode: 'progressive',
+    height: 480,
+    video: {
+      itag: 18,
+      mime: 'video/mp4',
+      codecs: 'avc1.42001E, mp4a.40.2',
+      url: `http://127.0.0.1:${webPort}/yt/pause`,
+      contentLength: ytLarge.length,
+      height: 480,
+    },
+  })
+  await seedYoutubeTask(pauseTask)
+  await startYoutubeTask(pauseTask.id)
+  let secondChunkStarted = false
+  for (let i = 0; i < 100; i++) {
+    await sleep(50)
+    const bucket = ytBuckets.get('/yt/pause')
+    if (bucket?.secondChunkStarted) {
+      secondChunkStarted = true
+      break
+    }
+  }
+  if (!secondChunkStarted) throw new Error('youtube pause test did not reach second chunk')
+  await evalOn(
+    tasksTarget.webSocketDebuggerUrl,
+    `chrome.runtime.sendMessage({target:'background',type:'pauseTask',id:${JSON.stringify(pauseTask.id)}})`,
+  )
+  const pausedTask = await waitForTask(tasksTarget.webSocketDebuggerUrl, tasksTarget, pauseTask.id, 60)
+  if (!pausedTask || pausedTask.status !== 4) {
+    throw new Error('youtube pause failed: ' + JSON.stringify(pausedTask))
+  }
+  const pausePart0 = await opfsFileStat('YT Pause/v/000000.ok')
+  if (!pausePart0.exists) throw new Error('youtube pause lost completed part')
+  const chunk0Before = ytBuckets.get('/yt/pause').ranges.filter((r) => r === 'bytes=0-2097151').length
+  await startYoutubeTask(pauseTask.id)
+  const resumedTask = await waitForTask(tasksTarget.webSocketDebuggerUrl, tasksTarget, pauseTask.id, 200)
+  if (!resumedTask || resumedTask.status !== 2) {
+    throw new Error('youtube resume failed: ' + JSON.stringify(resumedTask))
+  }
+  const resumedStat = await opfsFileStat('YT Pause.mp4')
+  if (!resumedStat.exists || resumedStat.size !== ytLarge.length) {
+    throw new Error('youtube resumed output mismatch: ' + JSON.stringify(resumedStat))
+  }
+  const chunk0After = ytBuckets.get('/yt/pause').ranges.filter((r) => r === 'bytes=0-2097151').length
+  if (chunk0After !== chunk0Before) {
+    throw new Error(`youtube resume re-downloaded completed part: ${chunk0Before} -> ${chunk0After}`)
+  }
+  if (await opfsDirExists('YT Pause')) throw new Error('youtube pause temp dir not cleaned')
+  await evalOn(
+    tasksTarget.webSocketDebuggerUrl,
+    `chrome.runtime.sendMessage({target:'background',type:'setConfig',config:{maxSegmentWorkers:5}})`,
+  )
+  console.log('YouTube pause/resume OK', resumedStat.size, 'bytes')
+
   await evalOn(
     tasksTarget.webSocketDebuggerUrl,
     `chrome.runtime.sendMessage({target:'background',type:'flushLogs'})`,
@@ -405,6 +871,7 @@ try {
 } finally {
   chrome.kill()
   await new Promise((resolve) => server.close(resolve))
+  await new Promise((resolve) => secondServer.close(resolve))
   await sleep(500)
   fs.rmSync(userDataDir, { recursive: true, force: true })
 }
